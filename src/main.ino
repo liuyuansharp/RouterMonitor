@@ -168,10 +168,18 @@ void getCPUUsage()
 {
     if (getNetDataInfo("system.cpu", netChartData))
     {
-        Serial.print("CPU Usage: ");
-        Serial.println(String(netChartData.max).c_str());
+        // netdata v2 忽略了 options=s（服务端不再替我们求和），所以自己把
+        // user/system/iowait... 各维度加起来。system.cpu 的单位就是 percentage，
+        // 实测 24h 内各维度之和的最大值 65.8（从未超过 100），说明这个和本身就是整机占用率，
+        // 不需要再除以核数（除以 27 会让表盘常年停在 1% 附近，正是之前“接近 0”的观感）。
+        cpu_usage = netChartData.latest_sum;
+        if (cpu_usage < 0.0)
+            cpu_usage = 0.0;
+        if (cpu_usage > 100.0)
+            cpu_usage = 100.0;
 
-        cpu_usage = netChartData.max;
+        Serial.print("CPU Usage: ");
+        Serial.println(String(cpu_usage).c_str());
     }
 }
 
@@ -180,9 +188,14 @@ void getMemoryUsage()
     if (getNetDataInfo("mem.available", netChartData))
     {
         Serial.print("Memory Available: ");
-        Serial.println(String(netChartData.max).c_str());
+        Serial.println(String(netChartData.latest).c_str());
 
-        mem_usage = 100 * (1.0 - netChartData.max / (1024 * g_conf.tot_memory));
+        // netdata v2：维度 available -> avail，单位 KiB -> MiB；1024*GB 正好是 MiB
+        mem_usage = 100.0 * (1.0 - netChartData.latest / (1024.0 * (double)g_conf.tot_memory));
+        if (mem_usage < 0.0)
+            mem_usage = 0.0;
+        if (mem_usage > 100.0)
+            mem_usage = 100.0;
     }
 }
 
@@ -220,9 +233,10 @@ void getNetworkReceived()
     if (getNetDataInfoWithDimension(g_conf.network.c_str(), netChartData, "received"))
     {
         Serial.print("Received: ");
-        Serial.println(String(netChartData.max).c_str());
+        Serial.println(String(netChartData.max_abs).c_str());
 
-        down_speed = netChartData.max / 8.0; // byte = 8 bit
+        // netdata 单位是 kilobits/s -> KB/s；br0 的计数器会回绕出负值，取绝对值
+        down_speed = netChartData.max_abs / 8.0;
         down_speed_max = updateNetSeries(download_serise, down_speed);
         lv_chart_set_points(chart, ser2, download_serise);
     }
@@ -233,9 +247,10 @@ void getNetworkSent()
     if (getNetDataInfoWithDimension(g_conf.network.c_str(), netChartData, "sent"))
     {
         Serial.print("Sent: ");
-        Serial.println(String(netChartData.max).c_str());
+        Serial.println(String(netChartData.max_abs).c_str());
 
-        up_speed = -1 * netChartData.max / 8.0;
+        // 老代码靠乘 -1 兜住 sent 的负值；直接取绝对值，正负两种情况都正确
+        up_speed = netChartData.max_abs / 8.0;
         up_speed_max = updateNetSeries(upload_serise, up_speed);
         lv_chart_set_points(chart, ser1, upload_serise);
     }
@@ -243,27 +258,41 @@ void getNetworkSent()
 
 void getTemperature()
 {
+    // netdata v2 把 coretemp 拆成“每个传感器一张图”，数值直接就是摄氏度
+    // （实测 Package_id_0 = 66、Package_id_1 = 60），所以不再除以核心数
+    bool got0 = false;
+    bool got1 = false;
+    double temp_value0 = 0.0;
+    double temp_value1 = 0.0;
+
     if (getNetDataInfo(g_conf.temp.c_str(), netChartData))
     {
-        Serial.print("Temperature: ");
-        Serial.println(String(netChartData.max).c_str());
+        temp_value0 = netChartData.latest;
+        got0 = true;
 
-        temp_value = netChartData.max / g_conf.core;
+        Serial.print("Temperature: ");
+        Serial.println(String(temp_value0).c_str());
     }
 
-    if(g_conf.temp1 != "")
-    {   
-        double temp_value1 = 0.0;
+    if (g_conf.temp1 != "")
+    {
         if (getNetDataInfo(g_conf.temp1.c_str(), netChartData))
         {
+            temp_value1 = netChartData.latest;
+            got1 = true;
+
             Serial.print("Temperature1: ");
-            Serial.println(String(netChartData.max).c_str());
-
-            temp_value1 = netChartData.max / g_conf.core;
+            Serial.println(String(temp_value1).c_str());
         }
-
-        temp_value = (temp_value + temp_value1) / 2;
     }
+
+    if (got0 && got1)
+        temp_value = (temp_value0 + temp_value1) / 2;
+    else if (got0)
+        temp_value = temp_value0; // 取不到第二路时，不能把 0 平均进去
+    else if (got1)
+        temp_value = temp_value1;
+    // 一个都没取到就保持上一次的 temp_value，别让圆弧掉到 0
 }
 
 void updateNetworkInfoLabel()
